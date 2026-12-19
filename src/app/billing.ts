@@ -38,3 +38,35 @@ export function renewed<T extends Bill>(bill: T, today: number) {
   const date = new Date(next > today ? next : shift(bill, n + 1)).toISOString().slice(0, 10);
   return { ...bill, anchorDay: bill.anchorDay ?? start.getUTCDate(), nextBillingDate: date };
 }
+
+export type Plan = Bill & {
+  price: number;
+  currency: 'USD' | 'CNY';
+  status?: 'active' | 'paused' | 'cancelled';
+};
+export function active(plan: Plan) {
+  return !plan.status || plan.status === 'active';
+}
+export function yuan(plan: Plan) {
+  return Math.round(plan.price * (plan.currency === 'USD' ? 7.2 : 1) * 100) / 100;
+}
+export function annual(plan: Plan) {
+  return active(plan) ? yuan(plan) * (plan.cycle === 'monthly' ? 12 : 1) : 0;
+}
+
+// Half-open interval, starting no earlier than the recorded next charge.
+// Overdue plans are excluded until explicitly reconciled.
+export function forecast<T extends Plan>(plans: T[], today: number, from: number, until: number) {
+  const start = Math.max(today, from);
+  const events: {day: number; plan: T; amount: number}[] = [];
+  for (const plan of plans) {
+    const first = Date.parse(plan.nextBillingDate);
+    if (!active(plan) || first < today || first >= until) continue;
+    let day = first;
+    for (let n = 1; day < until; n++) {
+      if (day >= start) events.push({day, plan, amount: yuan(plan)});
+      day = shift(plan, n);
+    }
+  }
+  return events.sort((a,b) => a.day - b.day);
+}
