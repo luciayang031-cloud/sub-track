@@ -1,14 +1,17 @@
 'use client';
 
 import { type FormEvent, useEffect, useState } from 'react';
-import { todayIndex, validDate, daysUntil, label, renewed, active, annual, forecast, type Plan } from './billing';
+import { todayIndex, validDate, daysUntil, label, renewed, active, annual, forecast, type Plan, currencies, type Currency, yuan } from './billing';
 
 const DAY = 86400000;
 const money = (n:number) => '¥'+n.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
 const color = (i:number)=>['#32755f','#9280c6','#d88a43','#5687ba','#b96872'][i%5];
 
 type BillingCycle = 'monthly' | 'yearly';
-type Currency = 'CNY' | 'USD';
+import {useRates} from './useRates';
+import {Brand} from './Brand';
+const symbols = {CNY:'¥',USD:'$',EUR:'€',JPY:'JP¥',KRW:'₩',HKD:'HK$'};
+const original = (p:Subscription)=>symbols[p.currency]+p.price.toLocaleString('zh-CN',{minimumFractionDigits:2});
 
 type Subscription = {
   id: number;
@@ -49,7 +52,8 @@ function normalizeSubscription(item: LegacySubscription, index: number): Subscri
         : NaN;
   const rawDate = typeof item.nextBillingDate === 'string' ? item.nextBillingDate : '';
   const cycle: BillingCycle = item.cycle === 'yearly' ? 'yearly' : 'monthly';
-  const currency: Currency = item.currency === 'USD' ? 'USD' : 'CNY';
+  const currency = item.currency ?? 'CNY';
+  if (!currencies.includes(currency)) return null;
   const category = typeof item.category === 'string' && item.category.trim() ? item.category.trim() : '其他';
   const note = typeof item.note === 'string' ? item.note.trim() : '';
 
@@ -223,6 +227,10 @@ export default function Page() {
     URL.revokeObjectURL(url);
   };
 
+  const fx = useRates();
+  const {rates} = fx;
+  const [unit,setUnit] = useState<Currency>('USD');
+  const scaleFor = (c:Currency)=>c==='JPY'?100:c==='KRW'?1000:1;
   const [offset,setOffset] = useState(0);
   const [focusDay,setFocusDay] = useState<number|null>(null);
   const [skip,setSkip] = useState<number[]>([]);
@@ -236,16 +244,28 @@ export default function Page() {
   const end = month(offset+1);
   const date = new Date(first);
   const plans = subscriptions.filter(active);
-  const cost = (items:Subscription[]) => items.reduce((sum,p)=>sum+annual(p),0);
+  const cost = (items:Subscription[]) => items.reduce((sum,p)=>sum+annual(p,rates),0);
   const total = cost(plans);
   const savings = cost(plans.filter(p=>skip.includes(p.id)));
   const due = plans.filter(p=>Date.parse(p.nextBillingDate)<today);
-  const events = forecast(plans,today,first,end);
+  const events = forecast(plans,today,first,end,rates);
   const sum = (list:typeof events)=>list.reduce((s,e)=>s+e.amount,0);
-  const week = forecast(plans,today,today,today+7*DAY);
+  const week = forecast(plans,today,today,today+7*DAY,rates);
   const selected = events.filter(e=>focusDay===null || e.day===focusDay);
   const groups = new Map<string,number>();
-  plans.forEach(p=>groups.set(p.category,(groups.get(p.category)||0)+annual(p)));
+  plans.forEach(p=>groups.set(p.category,(groups.get(p.category)||0)+annual(p,rates)));
+  const months = Array.from({length:6},(_,i)=>({
+    label:(new Date(month(i)).getUTCMonth()+1)+'月',
+    value:sum(forecast(plans,today,month(i),month(i+1),rates))
+  }));
+  const peak=Math.max(...months.map(m=>m.value));
+  const breakdown=Array.from(groups).sort((a,b)=>b[1]-a[1]);
+  let cursor=0;
+  const slices=breakdown.map(([,value],i)=>{
+    const start=cursor;
+    cursor+=value/total*100;
+    return color(i)+' '+start+'% '+cursor+'%';
+  });
   const title = (p:Subscription)=>p.status==='paused'?'已暂停':p.status==='cancelled'?'已取消': '进行中';
   const rows = subscriptions.filter(p=>(tab==='全部'||title(p)===tab)&&p.name.toLowerCase().includes(search.trim().toLowerCase())).sort((a,b)=>Number(active(b))-Number(active(a))||a.nextBillingDate.localeCompare(b.nextBillingDate));
   function change(p:Subscription,status:NonNullable<Subscription['status']>) {
@@ -265,6 +285,13 @@ export default function Page() {
       {demo && <p className="notice">示例模式 · 可试用所有功能，修改不保存。新增首条订阅后自动清除示例。</p>}
       <header><div><small>OVERVIEW　/　{todayTimestamp && new Date(today).toISOString().slice(0,10)}</small><h1>订阅总览</h1></div>
       <button className="accent" aria-expanded={sim} onClick={()=>setSim(!sim)}>{sim?'收起模拟':'节省模拟 ↗'}</button></header>
+      <div className="fx">
+        <label>参考汇率 <select aria-label="查看外币汇率" value={unit} onChange={e=>setUnit(e.target.value as Currency)}>
+          {currencies.filter(c=>c!=='CNY').map(c=><option key={c} value={c}>{scaleFor(c)} {c}</option>)}
+        </select> ≈ <b>¥{(rates[unit]*scaleFor(unit)).toFixed(4)}</b></label>
+        <span aria-live="polite">{fx.date?'ECB · '+fx.date:'暂用内置估算'} · {fx.status}{fx.date&&fx.status==='更新失败'?'，使用缓存':''}</span>
+        <button onClick={fx.refresh} disabled={fx.status==='更新中'}>↻ 刷新</button>
+      </div>
       <div className="summary">
         <section className="hero"><span>未来 7 天预计扣费</span><strong>{money(sum(week))}</strong><small>含今天 · 共 {week.length} 笔</small></section>
         <section>月均成本<strong>{money(total/12)}</strong><small>年付按 12 个月分摊</small></section>
@@ -273,7 +300,7 @@ export default function Page() {
       {sim && <section className="simulate">
         <div className="bar"><h2>如果停止续订…</h2><button onClick={()=>setSkip([])}>重置</button></div>
         <p>勾选想停掉的服务，按全年不再续订估算。不会修改账单或取消服务。</p>
-        <div className="choices">{plans.length?plans.map(p=><label key={p.id}><input type="checkbox" checked={skip.includes(p.id)} onChange={()=>setSkip(prev=>prev.includes(p.id)?prev.filter(i=>i!==p.id):[...prev,p.id])}/>{p.name} · {money(annual(p))}/年</label>):'暂无进行中的订阅'}</div>
+        <div className="choices">{plans.length?plans.map(p=><label key={p.id}><input type="checkbox" checked={skip.includes(p.id)} onChange={()=>setSkip(prev=>prev.includes(p.id)?prev.filter(i=>i!==p.id):[...prev,p.id])}/>{p.name} · {money(annual(p,rates))}/年</label>):'暂无进行中的订阅'}</div>
         <div aria-live="polite">每年可省 <b>{money(savings)}</b>　降低 {total?(100*savings/total).toFixed(1):0}%　调整后每年 {money(total-savings)}</div>
       </section>}
       {due.length>0 && <a className="warning" href="#list" onClick={()=>{setTab('全部');setSearch('')}}>{due.length} 项扣费日已过，待核对。已计入成本，暂不计入扣费预测。　去核对 ↓</a>}
@@ -299,13 +326,33 @@ export default function Page() {
           <div className="bar"><h2>{focusDay!==null?new Date(focusDay).getUTCDate()+' 日':offset?'全月':'本月剩余'}预计扣费</h2>
           {focusDay!==null && <button onClick={()=>setFocusDay(null)}>全部日期</button>}</div>
           <strong>{money(sum(selected))}</strong>
-          {selected.map(({plan,amount,day})=><div className="entry" key={plan.id}><small>{new Date(day).getUTCDate()} 日</small><span>{plan.name}</span><b>{money(amount)}</b></div>)}
+          {selected.map(({plan,amount,day})=><div className="entry" key={plan.id}><small>{new Date(day).getUTCDate()} 日</small><span>{plan.name}{plan.currency!=='CNY'&&<small>{original(plan)}</small>}</span><b>{money(amount)}</b></div>)}
           {!selected.length && <p>这段时间没有预计扣费。</p>}
           <p>按下次扣费日和续订周期推算，不含已过去的日期。年付在到期日一次计入。</p>
         </section>
       </div>
-      {total>0 && <section className="categories"><h2>月均成本构成</h2><div className="strip">{Array.from(groups,([name,value],i)=><i key={name} style={{width:value/total*100+'%',background:color(i)}}/>)}</div>
-      <div className="legend">{Array.from(groups,([name,value],i)=><span key={name}><i style={{background:color(i)}}/>{name} · {money(value/12)} ({Math.round(value/total*100)}%)</span>)}</div></section>}
+      <div className="insights">
+        <section>
+          <h2>月均成本构成</h2>
+          {total>0?<div className="split">
+            <div className="ring" style={{background:'conic-gradient('+slices.join(',')+')'}}>
+              <div><small>月均支出</small><b>{money(total/12)}</b></div>
+            </div>
+            <div className="keylist">{breakdown.map(([name,value],i)=><div key={name}>
+              <i style={{background:color(i)}}/><span>{name}</span><b>{money(value/12)}</b><small>{Math.round(value/total*100)}%</small>
+            </div>)}</div>
+          </div>:<p>添加进行中的订阅后查看分类。</p>}
+        </section>
+        <section className="outlook">
+          <div className="bar"><h2>未来六个月扣费</h2><small>合计 {money(months.reduce((a,m)=>a+m.value,0))}</small></div>
+          <div className="chart">{months.map(({label,value},i)=><button key={label} aria-pressed={offset===i}
+            onClick={()=>{setOffset(i);setFocusDay(null);document.querySelector('.panel')?.scrollIntoView({block:'nearest'})}}>
+            <b title={money(value)}>{value>=10000?(value/10000).toFixed(1)+'万':money(value).replace(/\.00$/,'')}</b>
+            <i style={{height:peak?Math.max(value?3:0,100*value/peak):0}}/>
+            <span>{label}</span></button>)}</div>
+          <p>本月仅含剩余扣费，年付按到期日计入。点月份查看日历。</p>
+        </section>
+      </div>
       <section id="list">
         <div className="bar"><h2>我的订阅</h2><input type="search" aria-label="搜索订阅名称" placeholder="搜索订阅名称" value={search} onChange={e=>setSearch(e.target.value)}/></div>
         <div className="filters">{['全部','进行中','已暂停','已取消'].map(t=><button key={t} aria-pressed={t===tab} onClick={()=>setTab(t)}>{t}</button>)}</div>
@@ -314,15 +361,19 @@ export default function Page() {
           const left=daysUntil(p.nextBillingDate,today);
           const state=active(p)?label(left)||'还有 '+left+' 天':title(p);
           return <article key={p.id}>
-            <div className="identity"><b style={{background:color(i)}}>{Array.from(p.name)[0]}</b><div><b>{p.name}</b><small>{p.category}</small></div></div>
-            <div><b>{p.currency==='USD'?'$':'¥'}{p.price.toFixed(2)}</b> / {p.cycle==='monthly'?'月':'年'}<small>{active(p)?'':'原定 '}{p.nextBillingDate}</small></div>
+            <div className="identity"><Brand name={p.name} color={color(i)}/><div><b>{p.name}</b><small>{p.category}</small></div></div>
+            <div><b>{original(p)}</b> / {p.cycle==='monthly'?'月':'年'}{p.currency!=='CNY'&&<small>≈ {money(yuan(p,rates))}</small>}<small>{active(p)?'':'原定 '}{p.nextBillingDate}</small></div>
             <span className={active(p)&&left<=3?'hot':''}>{state}</span>
             <div className="controls">
               {active(p)&&left<=0 && <button className="accent" onClick={()=>confirmRenewal(p)}>确认已续费</button>}
+              <details onBlur={e=>{if(e.relatedTarget&&!e.currentTarget.contains(e.relatedTarget))e.currentTarget.open=false}}
+                onKeyDown={e=>{if(e.key==='Escape')e.currentTarget.open=false}}>
+                <summary aria-label={p.name+' 更多操作'}>···</summary>
+                <div onClick={e=>{const menu=e.currentTarget.closest('details');if(menu)menu.open=false}}>
               <button onClick={()=>openEditModal(p)}>编辑</button>
               {active(p)?<button onClick={()=>change(p,'paused')}>暂停</button>:<button onClick={()=>change(p,'active')}>恢复</button>}
               {p.status!=='cancelled' && <button onClick={()=>change(p,'cancelled')}>标记取消</button>}
-              <button onClick={()=>deleteSubscription(p.id)}>删除</button>
+              <button onClick={()=>deleteSubscription(p.id)}>删除</button></div></details>
             </div>
             {p.note && <p className="memo">{p.note}</p>}
           </article>
@@ -330,7 +381,7 @@ export default function Page() {
         </fieldset>
         {!rows.length && <p>{search||tab!=='全部'?'没有匹配的订阅':'新增订阅，记录第一笔开支。'}</p>}
       </section>
-      <footer>数据仅保存在当前浏览器 · 估算汇率 1 USD ≈ 7.20 CNY　 /　SubTrack by Lucia</footer>
+      <footer><b>↻ SubTrack · 订迹</b><span>账单仅保存在此浏览器 · 汇率由 Frankfurter 提供，仅供估算</span><button onClick={exportSubscriptions} disabled={!hasLoadedFromStorage}>导出备份 ↓</button></footer>
       {showAddForm && hasLoadedFromStorage ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 px-4 backdrop-blur-sm">
           <div className="max-h-[90dvh] overflow-y-auto w-full max-w-md rounded-2xl border border-white/40 bg-white/80 p-6 shadow-xl backdrop-blur-xl transition-all duration-300">
@@ -372,9 +423,9 @@ export default function Page() {
                 onChange={(event) => setFormData((current) => ({ ...current, currency: event.target.value as Currency }))}
                 className="h-10 w-full rounded-md border border-[#e8e8e8] px-3 text-sm outline-none transition-all duration-300 focus:border-[#d4d4d4]"
               >
-                <option value="CNY">¥ CNY</option>
-                <option value="USD">$ USD</option>
+                {currencies.map(c=><option value={c} key={c}>{symbols[c]} {c}</option>)}
               </select>
+              {formData.currency!=='CNY' && <div className="preview" aria-live="polite">每期约 {money(yuan(formData,rates))} · {fx.date||'内置估算'} {fx.status==='更新失败'&&fx.date?'缓存':''}</div>}
               <select
                 value={formData.cycle}
                 onChange={(event) => setFormData((current) => ({ ...current, cycle: event.target.value as BillingCycle }))}
