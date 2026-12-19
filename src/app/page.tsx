@@ -1,6 +1,7 @@
 'use client';
 
 import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { todayIndex, validDate, daysUntil, progress as billingProgress, label, renewed } from './billing';
 
 type BillingCycle = 'monthly' | 'yearly';
 type Currency = 'CNY' | 'USD';
@@ -14,6 +15,7 @@ type Subscription = {
   category: string;
   nextBillingDate: string;
   note?: string;
+  anchorDay?: number;
 };
 
 type NewSubscriptionForm = Omit<Subscription, 'id'>;
@@ -30,39 +32,12 @@ const initialSubscriptions: Subscription[] = [
 
 const emptyForm: NewSubscriptionForm = { name: '', price: 0, currency: 'CNY', cycle: 'monthly', category: '', nextBillingDate: '', note: '' };
 const STORAGE_KEY = 'subtrack.subscriptions';
-const DAY_IN_MS = 24 * 60 * 60 * 1000;
 const USD_TO_CNY = 7.2;
 const CATEGORY_COLORS = ['#8ea3b5', '#6a88f7', '#8b6cf6', '#ec6a5f', '#4ea88d', '#f2a54a'];
 const BRAND_HOSTS: Record<string, string> = {
   claude: 'claude.ai',
   gemini: 'gemini.google.com',
 };
-
-function startOfDay(date: Date): Date {
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
-}
-
-function getDaysUntilBilling(nextBillingDate: string, today: number): number {
-  const nextDate = startOfDay(new Date(nextBillingDate)).getTime();
-  return Math.ceil((nextDate - today) / DAY_IN_MS);
-}
-
-function getPreviousBillingDate(nextBillingDate: string, cycle: BillingCycle): Date {
-  const next = new Date(nextBillingDate);
-  const previous = new Date(next);
-  if (cycle === 'monthly') previous.setMonth(previous.getMonth() - 1);
-  if (cycle === 'yearly') previous.setFullYear(previous.getFullYear() - 1);
-  return previous;
-}
-
-function getBillingProgress(nextBillingDate: string, cycle: BillingCycle, today: number): number {
-  const next = startOfDay(new Date(nextBillingDate)).getTime();
-  const previous = startOfDay(getPreviousBillingDate(nextBillingDate, cycle)).getTime();
-  const total = Math.max(next - previous, DAY_IN_MS);
-  const elapsed = today - previous;
-  const rawProgress = (elapsed / total) * 100;
-  return Math.min(100, Math.max(0, rawProgress));
-}
 
 function toCny(amount: number, currency: Currency): number {
   return currency === 'USD' ? amount * USD_TO_CNY : amount;
@@ -84,7 +59,7 @@ function normalizeSubscription(item: LegacySubscription, index: number): Subscri
   const category = typeof item.category === 'string' && item.category.trim() ? item.category.trim() : '其他';
   const note = typeof item.note === 'string' ? item.note.trim() : '';
 
-  if (!rawName || !Number.isFinite(rawPrice) || rawPrice <= 0 || !rawDate) return null;
+  if (!rawName || !Number.isFinite(rawPrice) || rawPrice <= 0 || !validDate(rawDate)) return null;
 
   const parsedId =
     typeof item.id === 'number'
@@ -101,6 +76,7 @@ function normalizeSubscription(item: LegacySubscription, index: number): Subscri
     cycle,
     category,
     nextBillingDate: rawDate,
+    anchorDay: item.anchorDay && Number.isInteger(item.anchorDay) && item.anchorDay > 0 && item.anchorDay <= 31 ? item.anchorDay : undefined,
     note,
   };
 }
@@ -137,12 +113,14 @@ function ServiceIcon({ name }: { name: string }) {
 
 export default function Page() {
   const [isMounted, setIsMounted] = useState(false);
-  const [subscriptions, setSubscriptions] = useState<Subscription[]>(initialSubscriptions);
+  const [subscriptions, setSubscriptions] = useState<Subscription[]>([]);
   const [showAddForm, setShowAddForm] = useState(false);
   const [formData, setFormData] = useState<NewSubscriptionForm>(emptyForm);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [hasLoadedFromStorage, setHasLoadedFromStorage] = useState(false);
-  const [notificationStatus, setNotificationStatus] = useState<'default' | 'granted' | 'denied'>('default');
+  const [undo, setUndo] = useState<{before: Subscription; after: string} | null>(null);
+  const [storageError, setStorageError] = useState('');
+  const [demo, setDemo] = useState(false);
   const [search, setSearch] = useState('');
   const [progressReady, setProgressReady] = useState(false);
   const [headerDate, setHeaderDate] = useState('');
@@ -150,38 +128,45 @@ export default function Page() {
   const [todayTimestamp, setTodayTimestamp] = useState<number | null>(null);
 
   useEffect(() => {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      setHasLoadedFromStorage(true);
-      return;
-    }
     try {
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) {
-        setSubscriptions([]);
-        return;
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw === null) {
+        const today = todayIndex();
+        setSubscriptions(initialSubscriptions.map((item, i) => ({
+          ...item, nextBillingDate: new Date(today + [3, 12, -1][i] * 86400000).toISOString().slice(0, 10),
+        })));
+        setDemo(true);
+      } else {
+        const data: unknown = JSON.parse(raw);
+        if (!Array.isArray(data)) throw new Error();
+        const restored = data.map((item, i) => normalizeSubscription(item, i));
+        if (restored.some(item => !item)) throw new Error();
+        setSubscriptions(restored as Subscription[]);
       }
-
-      const restored = parsed
-        .map((item, index) => normalizeSubscription(item as LegacySubscription, index))
-        .filter((item): item is Subscription => item !== null);
-
-      setSubscriptions(restored);
-    } catch {
-      window.localStorage.removeItem(STORAGE_KEY);
-    } finally {
       setHasLoadedFromStorage(true);
+    } catch {
+      setStorageError('无法读取本机记录，原数据已保留。请检查浏览器存储后刷新。');
     }
   }, []);
 
   useEffect(() => {
-    if (!hasLoadedFromStorage) return;
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(subscriptions));
-  }, [hasLoadedFromStorage, subscriptions]);
+    if (!hasLoadedFromStorage || demo) return;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(subscriptions));
+      setStorageError('');
+    } catch {
+      setStorageError('未能保存，请先导出备份再离开。');
+    }
+  }, [hasLoadedFromStorage, subscriptions, demo]);
 
   useEffect(() => {
-    if (!('Notification' in window)) return;
-    setNotificationStatus(Notification.permission);
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== STORAGE_KEY && e.key !== null) return;
+      setHasLoadedFromStorage(false);
+      setStorageError('其他标签页已更新账单，请刷新以使用最新记录。');
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
   }, []);
 
   useEffect(() => {
@@ -191,22 +176,31 @@ export default function Page() {
 
   useEffect(() => {
     setIsMounted(true);
-    const now = new Date();
-    setTodayTimestamp(startOfDay(now).getTime());
-    const dateText = new Intl.DateTimeFormat('zh-CN', {
-      year: 'numeric',
-      month: 'long',
-      day: 'numeric',
-      weekday: 'long',
-    }).format(now);
-    setHeaderDate(dateText);
-    const dateTextEn = new Intl.DateTimeFormat('en-US', {
-      weekday: 'short',
-      month: 'short',
-      day: '2-digit',
-      year: 'numeric',
-    }).format(now);
-    setHeaderDateEn(dateTextEn);
+    function refreshDate() {
+      const now = new Date();
+      setTodayTimestamp(todayIndex(now));
+      const dateText = new Intl.DateTimeFormat('zh-CN', {
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
+        weekday: 'long',
+      }).format(now);
+      setHeaderDate(dateText);
+      const dateTextEn = new Intl.DateTimeFormat('en-US', {
+        weekday: 'short',
+        month: 'short',
+        day: '2-digit',
+        year: 'numeric',
+      }).format(now);
+      setHeaderDateEn(dateTextEn);
+    }
+    refreshDate();
+    const timer = window.setInterval(refreshDate, 60000);
+    window.addEventListener('focus', refreshDate);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', refreshDate);
+    };
   }, []);
 
   const metrics = useMemo(() => {
@@ -250,6 +244,8 @@ export default function Page() {
   }, [subscriptions]);
 
   const deleteSubscription = (id: number) => {
+    if (!window.confirm('删除这条订阅记录？这不会取消实际订阅。')) return;
+    setUndo(null);
     setSubscriptions((current) => current.filter((item) => item.id !== id));
   };
 
@@ -273,21 +269,23 @@ export default function Page() {
     setShowAddForm(true);
   };
 
-  const requestNotificationPermission = async () => {
-    if (!('Notification' in window)) return;
-    const permission = await Notification.requestPermission();
-    setNotificationStatus(permission);
+  const confirmRenewal = (item: Subscription) => {
+    const next = renewed(item, todayIndex());
+    if (!window.confirm(`确认「${item.name}」已续费至今？下次扣费日将更新为 ${next.nextBillingDate}。仅修改记录，不会发起付款。`)) return;
+    setSubscriptions(current => current.map(row => row.id === item.id ? next : row));
+    setUndo({ before: item, after: next.nextBillingDate });
   };
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const { name, category, nextBillingDate, cycle, price, currency, note } = formData;
-    if (!name.trim() || !category.trim() || !nextBillingDate || price <= 0) return;
+    if (!name.trim() || !category.trim() || !validDate(nextBillingDate) || price <= 0) return;
+    setUndo(null);
     if (editingId !== null) {
       setSubscriptions((current) =>
         current.map((item) =>
           item.id === editingId
-            ? { ...item, name: name.trim(), category: category.trim(), nextBillingDate, cycle, price, currency, note: note?.trim() ?? '' }
+            ? { ...item, anchorDay: item.nextBillingDate === nextBillingDate && item.cycle === cycle ? item.anchorDay : undefined, name: name.trim(), category: category.trim(), nextBillingDate, cycle, price, currency, note: note?.trim() ?? '' }
             : item
         )
       );
@@ -302,7 +300,9 @@ export default function Page() {
         currency,
         note: note?.trim() ?? '',
       };
-      setSubscriptions((current) => [newSub, ...current]);
+      setSubscriptions((current) => demo ? [newSub] : [newSub, ...current]);
+      setDemo(false);
+      setSearch('');
     }
     setFormData(emptyForm);
     setEditingId(null);
@@ -339,7 +339,7 @@ export default function Page() {
               <p className="text-xs tracking-[0.2em] text-[#7a7a7a]">SUBTRACK 订迹</p>
               <p className="mt-1 font-serif text-xs text-[#7a7a7a]/70">by Lucia</p>
               <h1 className="mt-3 font-serif text-4xl tracking-tight text-[#121212] md:text-5xl">Subscription Control Center</h1>
-              <p className="mt-3 text-sm text-[#707070]">Simple overview, clear spending, no surprises.</p>
+              <p className="mt-3 text-sm text-[#707070]">月付与年付统一折算为月均开支 · 估算汇率 1 USD ≈ 7.20 CNY</p>
             </div>
             {isMounted ? (
               <div className="rounded-xl bg-white/75 px-5 py-4 shadow-[0_8px_24px_rgb(0,0,0,0.05)]">
@@ -355,15 +355,17 @@ export default function Page() {
             <input
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              placeholder="Search subscriptions"
+              placeholder="搜索订阅名称"
               className="h-11 w-full rounded-lg border border-[#e5e8ec] bg-white/95 px-3 text-sm outline-none transition-all duration-300 focus:border-[#bac3cc]"
             />
           </div>
+          {demo && <p className="rounded-lg bg-blue-50 p-3 text-sm text-blue-900">当前为示例账单，修改仅供体验。添加第一条订阅后将自动移除示例。</p>}
+          {storageError && <p role="alert" className="text-sm text-red-700">{storageError}</p>}
         </header>
 
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
           <article className="rounded-xl bg-white p-5 shadow-[0_8px_30px_rgb(0,0,0,0.04)] transition-all duration-300 hover:-translate-y-1 hover:shadow-[0_14px_34px_rgb(0,0,0,0.08)]">
-            <p className="text-xs tracking-[0.12em] text-[#737373]">Monthly Total (月度总开支)</p>
+            <p className="text-xs tracking-[0.12em] text-[#737373]">Monthly Average (月均开支)</p>
             <p className="mt-3 text-3xl font-bold"><span className="mr-1 text-xl font-semibold">¥</span>{metrics.monthlyTotal.toFixed(2)}</p>
           </article>
           <article className="rounded-xl bg-white p-5 shadow-[0_8px_30px_rgb(0,0,0,0.04)] transition-all duration-300 hover:-translate-y-1 hover:shadow-[0_14px_34px_rgb(0,0,0,0.08)]">
@@ -371,7 +373,7 @@ export default function Page() {
             <p className="mt-3 text-3xl font-bold"><span className="mr-1 text-xl font-semibold">¥</span>{metrics.annualForecast.toFixed(2)}</p>
           </article>
           <article className="rounded-xl bg-white p-5 shadow-[0_8px_30px_rgb(0,0,0,0.04)] transition-all duration-300 hover:-translate-y-1 hover:shadow-[0_14px_34px_rgb(0,0,0,0.08)]">
-            <p className="text-xs tracking-[0.12em] text-[#737373]">Active Subs (活跃订阅数)</p>
+            <p className="text-xs tracking-[0.12em] text-[#737373]">Subscriptions (订阅记录)</p>
             <p className="mt-3 text-3xl font-bold">{metrics.activeSubs}</p>
           </article>
         </div>
@@ -400,18 +402,18 @@ export default function Page() {
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           {!isMounted || todayTimestamp === null ? (
             <div className="col-span-full rounded-xl bg-white p-10 text-center text-sm text-[#7a7a7a] shadow-[0_8px_30px_rgb(0,0,0,0.04)]">
-              Loading subscriptions...
+              正在读取订阅…
             </div>
           ) : filteredSubscriptions.length === 0 ? (
             <div className="col-span-full rounded-xl bg-white p-10 text-center text-sm text-[#7a7a7a] shadow-[0_8px_30px_rgb(0,0,0,0.04)]">
-              No subscriptions found. Try another keyword.
+              {search ? '没有找到匹配的订阅' : '点击新增，记录第一笔订阅'}
             </div>
           ) : (
             filteredSubscriptions.map((item) => {
-              const daysLeft = getDaysUntilBilling(item.nextBillingDate, todayTimestamp);
+              const daysLeft = daysUntil(item.nextBillingDate, todayTimestamp);
               const isUrgent = daysLeft <= 3;
               const isOverdue = daysLeft < 0;
-              const progress = getBillingProgress(item.nextBillingDate, item.cycle, todayTimestamp);
+              const progress = billingProgress(item, todayTimestamp);
               const billingDateColor = isOverdue ? 'text-red-600' : isUrgent ? 'text-amber-600' : 'text-[#424242]';
               const urgencyBarColor = isOverdue ? 'bg-red-500' : isUrgent ? 'bg-amber-500' : daysLeft <= 7 ? 'bg-orange-300' : 'bg-[#d4d8de]';
 
@@ -423,9 +425,9 @@ export default function Page() {
                   <span className={`absolute bottom-0 left-0 top-0 w-1 ${urgencyBarColor}`} />
                   {isUrgent ? (
                     <span
-                      className={`animate-pulse absolute right-4 top-4 rounded-full px-2.5 py-1 text-[10px] font-semibold tracking-[0.08em] ${isOverdue ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-700'}`}
+                      className={`absolute right-4 top-4 rounded-full px-2.5 py-1 text-[10px] font-semibold tracking-[0.08em] ${isOverdue ? 'bg-red-100 text-red-700' : 'bg-amber-100 text-amber-700'}`}
                     >
-                      即将扣费
+                      {label(daysLeft)}
                     </span>
                   ) : null}
 
@@ -437,12 +439,12 @@ export default function Page() {
                   <p className="mt-3 text-2xl font-bold">
                     <span className="mr-1 text-base font-semibold">{item.currency === 'USD' ? '$' : '¥'}</span>
                     {item.price.toFixed(2)}
-                    <span className="ml-1 text-sm font-medium text-[#7a7a7a]">/ {item.cycle}</span>
+                    <span className="ml-1 text-sm font-medium text-[#7a7a7a]">/ {item.cycle === 'monthly' ? '月' : '年'}</span>
                   </p>
 
                   <div className="mt-4 space-y-1 text-sm">
                     <p className="text-[#7a7a7a]">
-                      Next Billing: <span className={`font-semibold ${billingDateColor}`}>{item.nextBillingDate}</span>
+                      {isOverdue ? '原定扣费日' : '下次扣费日'}  <span className={`font-semibold ${billingDateColor}`}>{item.nextBillingDate}</span>
                     </p>
                   </div>
 
@@ -458,24 +460,29 @@ export default function Page() {
                   <div className="mt-3 flex items-end justify-between">
                     <span />
                     <p className={`text-xs ${billingDateColor}`}>
-                      {isOverdue ? `${Math.abs(daysLeft)} day(s) overdue` : daysLeft === 0 ? 'Due today' : `${daysLeft} day(s) remaining`}
+                      {isOverdue ? `已过 ${Math.abs(daysLeft)} 天` : daysLeft === 0 ? '今天到期' : `还有 ${daysLeft} 天`}
                     </p>
                   </div>
 
-                  <div className="mt-5 flex items-center gap-2">
+                  <div className="mt-5 flex flex-wrap items-center gap-2">
+                    {daysLeft <= 0 && (
+                      <button type="button" onClick={() => confirmRenewal(item)} className="rounded-md bg-[#26384b] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#38526c]">
+                        确认已续费
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => openEditModal(item)}
                       className="rounded-md border border-[#e5e5e5] px-3 py-1.5 text-xs font-medium text-[#4a4a4a] transition-all duration-300 hover:bg-[#f8f8f8]"
                     >
-                      Edit
+                      编辑
                     </button>
                     <button
                       type="button"
                       onClick={() => deleteSubscription(item.id)}
                       className="rounded-md border border-[#e5e5e5] px-3 py-1.5 text-xs font-medium text-[#4a4a4a] transition-all duration-300 hover:bg-[#f8f8f8]"
                     >
-                      Delete
+                      删除
                     </button>
                   </div>
 
@@ -505,9 +512,9 @@ export default function Page() {
 
       {showAddForm ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 px-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-white/40 bg-white/80 p-6 shadow-xl backdrop-blur-xl transition-all duration-300">
+          <div className="max-h-[90dvh] overflow-y-auto w-full max-w-md rounded-2xl border border-white/40 bg-white/80 p-6 shadow-xl backdrop-blur-xl transition-all duration-300">
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-lg font-semibold">{editingId !== null ? 'Edit Subscription' : 'Add Subscription'}</h2>
+              <h2 className="text-lg font-semibold">{editingId !== null ? '编辑订阅' : '新增订阅'}</h2>
               <button
                 type="button"
                 onClick={() => {
@@ -517,7 +524,7 @@ export default function Page() {
                 }}
                 className="text-sm text-[#777777] transition-all duration-300 hover:text-[#202020]"
               >
-                Close
+                关闭
               </button>
             </div>
 
@@ -526,7 +533,7 @@ export default function Page() {
                 required
                 value={formData.name}
                 onChange={(event) => setFormData((current) => ({ ...current, name: event.target.value }))}
-                placeholder="Name"
+                placeholder="订阅名称"
                 className="h-10 w-full rounded-md border border-[#e8e8e8] px-3 text-sm outline-none transition-all duration-300 focus:border-[#d4d4d4]"
               />
               <input
@@ -536,7 +543,7 @@ export default function Page() {
                 step="0.01"
                 value={formData.price || ''}
                 onChange={(event) => setFormData((current) => ({ ...current, price: Number(event.target.value) || 0 }))}
-                placeholder="Price"
+                placeholder="每期金额"
                 className="h-10 w-full rounded-md border border-[#e8e8e8] px-3 text-sm outline-none transition-all duration-300 focus:border-[#d4d4d4]"
               />
               <select
@@ -552,19 +559,19 @@ export default function Page() {
                 onChange={(event) => setFormData((current) => ({ ...current, cycle: event.target.value as BillingCycle }))}
                 className="h-10 w-full rounded-md border border-[#e8e8e8] px-3 text-sm outline-none transition-all duration-300 focus:border-[#d4d4d4]"
               >
-                <option value="monthly">monthly</option>
-                <option value="yearly">yearly</option>
+                <option value="monthly">月付</option>
+                <option value="yearly">年付</option>
               </select>
               <input
                 required
                 value={formData.category}
                 onChange={(event) => setFormData((current) => ({ ...current, category: event.target.value }))}
-                placeholder="Category"
+                placeholder="分类"
                 className="h-10 w-full rounded-md border border-[#e8e8e8] px-3 text-sm outline-none transition-all duration-300 focus:border-[#d4d4d4]"
               />
               <input
                 required
-                type="date"
+                type="date" min="1000-01-01" max="9999-12-31" aria-label="下次扣费日"
                 value={formData.nextBillingDate}
                 onChange={(event) => setFormData((current) => ({ ...current, nextBillingDate: event.target.value }))}
                 className="h-10 w-full rounded-md border border-[#e8e8e8] px-3 text-sm outline-none transition-all duration-300 focus:border-[#d4d4d4]"
@@ -572,7 +579,7 @@ export default function Page() {
               <input
                 value={formData.note ?? ''}
                 onChange={(event) => setFormData((current) => ({ ...current, note: event.target.value }))}
-                placeholder="Memo / Reason (Optional)"
+                placeholder="备注（选填）"
                 title="例如：为了整理相册，7天后需取消"
                 className="h-10 w-full rounded-md border border-[#e8e8e8] px-3 text-sm outline-none transition-all duration-300 focus:border-[#d4d4d4]"
               />
@@ -582,7 +589,7 @@ export default function Page() {
                 type="submit"
                 className="mt-2 h-10 w-full rounded-md border border-[#e5e5e5] bg-[#151515] text-sm font-medium text-white transition-all duration-300 hover:opacity-90"
               >
-                {editingId !== null ? 'Save Changes' : 'Create'}
+                {editingId !== null ? '保存修改' : '添加订阅'}
               </button>
             </form>
           </div>
@@ -591,11 +598,11 @@ export default function Page() {
 
       <button
         type="button"
-        onClick={openAddModal}
-        className="fixed bottom-5 right-16 z-40 inline-flex h-12 items-center justify-center rounded-full bg-gradient-to-br from-[#2f3540] to-[#171a1f] px-4 text-sm font-semibold text-white shadow-[0_12px_30px_rgba(23,26,31,0.35)] transition-all duration-300 backdrop-blur hover:-translate-y-1 hover:shadow-[0_16px_36px_rgba(23,26,31,0.45)]"
-        aria-label="Add new subscription"
+        disabled={!hasLoadedFromStorage} onClick={openAddModal}
+        className="fixed bottom-5 right-5 z-40 inline-flex h-12 items-center justify-center rounded-full bg-gradient-to-br from-[#2f3540] to-[#171a1f] px-4 text-sm font-semibold text-white shadow-[0_12px_30px_rgba(23,26,31,0.35)] transition-all duration-300 backdrop-blur hover:-translate-y-1 hover:shadow-[0_16px_36px_rgba(23,26,31,0.45)]"
+        aria-label="新增订阅"
       >
-        + Add New
+        + 新增订阅
       </button>
 
       <button
@@ -606,15 +613,14 @@ export default function Page() {
         导出 JSON
       </button>
 
-      <button
-        type="button"
-        onClick={requestNotificationPermission}
-        className="fixed bottom-5 right-5 z-40 inline-flex h-9 w-9 items-center justify-center rounded-full border border-[#e6e6e6] bg-white text-sm shadow-sm transition-all duration-300 hover:-translate-y-1 hover:shadow"
-        aria-label="Request notification permission"
-        title={`Notifications: ${notificationStatus}`}
-      >
-        🔔
-      </button>
+      {undo && <div role="status" className="fixed inset-x-4 bottom-20 z-40 mx-auto flex max-w-md items-center justify-between gap-3 rounded-xl bg-[#203448] px-4 py-3 text-sm text-white shadow-lg">
+        <span className="min-w-0 break-words">{undo.before.name} 下次扣费日已更新为 {undo.after}</span>
+        <button className="shrink-0 underline" onClick={() => {
+          setSubscriptions(rows => rows.map(row => row.id === undo.before.id ? undo.before : row));
+          setUndo(null);
+        }}>撤销</button>
+        <button aria-label="关闭提示" onClick={() => setUndo(null)}>×</button>
+      </div>}
     </main>
   );
 }
